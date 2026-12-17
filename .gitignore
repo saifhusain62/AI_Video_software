@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node
+node_modules/
+
+# AI Engine & downloaded models (installed via Setup AI Models.command)
+ai-engine/
+
+# Runtime workspace (projects, media, exports, thumbs, tmp)
+workspace/
+
+# macOS
+.DS_Store

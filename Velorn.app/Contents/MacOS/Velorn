@@ -1,0 +1,4 @@
+#!/bin/bash
+# Opens Velorn.command (next to this app) in Terminal so the editor server can run.
+APP_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+open -a Terminal "$APP_DIR/Velorn.command"
