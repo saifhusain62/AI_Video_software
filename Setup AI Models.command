@@ -1,100 +1,95 @@
 #!/bin/bash
-# One-time setup of the local AI video engine:
-#   ComfyUI  +  LTX-Video 2B 0.9.6 distilled  +  T5-XXL fp8 text encoder
+# One-time setup of Velorn's AI video engine:
+#   FastMetal-5B-QAD  (Wan 2.2 TI2V 5B, distilled + INT8 for Apple Silicon)
+#   run by FastVideo's MLX runtime — https://github.com/hao-ai-lab/FastVideo
 cd "$(dirname "$0")" || exit 1
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-set -o pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 ENGINE="ai-engine"
-COMFY="$ENGINE/ComfyUI"
-LTX_URL="https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltxv-2b-0.9.6-distilled-04-25.safetensors"
-T5_URL="https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn.safetensors"
+FV="$ENGINE/FastVideo"
+MODEL="$ENGINE/models/FastMetal-5B-QAD"
+TAE_URL="https://raw.githubusercontent.com/madebyollin/taehv/563f40bdc820ed86bcad72ea515ee48f06bd22ec/taew2_2.pth"
+TAE_SHA="d053e216ca50e2bb837bbcd79b85f0366bea00e5938025572382a773b74c559a"
 pause() { read -r -p "Press Enter to close"; }
 
 echo ""
-echo "Velorn · AI video engine setup"
+echo "Velorn · AI video engine setup — Wan 2.2 (FastMetal-5B)"
 echo "------------------------------------------------------------"
-echo "This downloads about 12 GB (ComfyUI + PyTorch ≈ 1.5 GB,"
-echo "LTX-Video 2B ≈ 6 GB, T5 text encoder ≈ 5 GB)."
+echo "Downloads about 17 GB (video model ~5 GB, text encoder ~11 GB, runtime ~1.5 GB)."
 echo ""
+
+# Stop the old LTX engine if it is still running (frees its memory and the disk space of its deleted models)
+for pid in $(lsof -nP -iTCP:8188 -sTCP:LISTEN -t 2>/dev/null); do kill "$pid" 2>/dev/null; done
+sleep 2
 
 FREE_GB=$(df -g . | awk 'NR==2 {print $4}')
 echo "Free disk space here: ${FREE_GB} GB"
-if [ "${FREE_GB:-0}" -lt 15 ]; then
-  echo "⚠️  You need at least 15 GB free (models + room for your videos)."
-  echo "   Free up some space first (empty Trash, delete old downloads)."
+if [ ! -f "$MODEL/mlx_dit.json" ] && [ "${FREE_GB:-0}" -lt 20 ]; then
+  echo "⚠️  About 20 GB free is needed. Free some space first (Trash, Downloads, old videos)."
   read -r -p "Type 'yes' to continue anyway, or press Enter to stop: " ans
   [ "$ans" = "yes" ] || exit 1
 fi
 
-# ---- Homebrew + FFmpeg (needed for exporting and for AI clip encoding)
+# ---- Homebrew tools
 if ! command -v brew >/dev/null 2>&1; then
-  echo ""
-  echo "Installing Homebrew (Mac package manager). macOS will ask for YOUR Mac password below —"
-  echo "type it and press Enter (nothing shows while you type)."
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || { echo "Homebrew install failed"; pause; exit 1; }
+  echo "Installing Homebrew — macOS will ask for YOUR Mac password (nothing shows while you type)."
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || { pause; exit 1; }
   [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
-  [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"
 fi
-if ! command -v ffmpeg >/dev/null 2>&1; then
-  echo "Installing FFmpeg…"
-  brew install ffmpeg || echo "⚠️  FFmpeg install failed — run 'brew install ffmpeg' later."
-fi
+command -v ffmpeg >/dev/null 2>&1 || { echo "Installing FFmpeg…"; yes | brew install ffmpeg; }
+command -v uv >/dev/null 2>&1 || { echo "Installing uv (Python manager)…"; yes | brew install uv; }
+command -v git >/dev/null 2>&1 || { echo "git is missing. Run: xcode-select --install"; pause; exit 1; }
 
-if ! command -v git >/dev/null 2>&1; then
-  echo "git is missing. Run:  xcode-select --install   then start this setup again."; pause; exit 1
-fi
-
-PY=""
-for c in /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 /opt/homebrew/bin/python3.13 /usr/local/bin/python3.12 /usr/local/bin/python3.11 /opt/homebrew/bin/python3; do
-  if [ -x "$c" ] && "$c" -c "import sys; sys.exit(0 if (3,10) <= sys.version_info[:2] <= (3,13) else 1)" 2>/dev/null; then PY="$c"; break; fi
-done
-if [ -z "$PY" ]; then
-  if command -v brew >/dev/null 2>&1; then
-    echo "Installing Python 3.12 with Homebrew…"
-    brew install python@3.12 && PY="$(brew --prefix)/bin/python3.12"
-  fi
-fi
-if [ -z "$PY" ]; then
-  echo "ComfyUI needs Python 3.10–3.13. Install Homebrew (https://brew.sh), then:  brew install python@3.12"
-  pause; exit 1
-fi
-echo "Using $($PY --version)"
-
-mkdir -p "$ENGINE"
-if [ -d "$COMFY/.git" ]; then
-  echo "Updating ComfyUI…"; git -C "$COMFY" pull --ff-only || true
+# ---- FastVideo runtime
+mkdir -p "$ENGINE/models"
+if [ -d "$FV/.git" ]; then
+  echo "Updating FastVideo…"; git -C "$FV" pull --ff-only || true
 else
-  echo "Downloading ComfyUI…"; git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY" || { pause; exit 1; }
+  echo "Downloading FastVideo (open source, Hao AI Lab @ UCSD)…"
+  git clone --depth 1 https://github.com/hao-ai-lab/FastVideo.git "$FV" || { pause; exit 1; }
+fi
+if [ ! -x "$FV/.venv/bin/python" ]; then
+  uv venv --python 3.12 --seed "$FV/.venv" || { echo "Could not create the Python 3.12 environment"; pause; exit 1; }
+fi
+echo "Installing the MLX runtime (a few minutes)…"
+( cd "$FV" && uv pip install --python .venv/bin/python -e ".[mlx]" ) || { echo "Install failed"; pause; exit 1; }
+
+# ---- Model weights (resumable)
+echo "Downloading FastMetal-5B-QAD (resumes if interrupted)…"
+export HF_XET_CHUNK_CACHE_SIZE_BYTES=0
+if [ -x "$FV/.venv/bin/hf" ]; then
+  "$FV/.venv/bin/hf" download FastVideo/FastMetal-5B-QAD --local-dir "$MODEL" --exclude "vae/*" \
+    || { echo "Download failed — run this setup again to resume."; pause; exit 1; }
+else
+  "$FV/.venv/bin/huggingface-cli" download FastVideo/FastMetal-5B-QAD --local-dir "$MODEL" --exclude "vae/*" \
+    || { echo "Download failed — run this setup again to resume."; pause; exit 1; }
 fi
 
-if [ ! -x "$COMFY/.venv/bin/python" ]; then "$PY" -m venv "$COMFY/.venv" || { pause; exit 1; }; fi
-echo "Installing PyTorch (Apple GPU / MPS) and ComfyUI requirements…"
-"$COMFY/.venv/bin/python" -m pip install --upgrade pip >/dev/null
-"$COMFY/.venv/bin/python" -m pip install torch torchvision torchaudio || { echo "PyTorch install failed"; pause; exit 1; }
-"$COMFY/.venv/bin/python" -m pip install -r "$COMFY/requirements.txt" || { echo "ComfyUI requirements failed"; pause; exit 1; }
+# ---- Tiny fast video decoder (TAEHV) used by the engine
+TAE="$HOME/.cache/fastvideo/taehv/taew2_2.pth"
+if [ ! -f "$TAE" ]; then
+  mkdir -p "$(dirname "$TAE")"
+  curl -L --fail --retry 3 -o "$TAE.tmp" "$TAE_URL" && \
+    [ "$(shasum -a 256 "$TAE.tmp" | awk '{print $1}')" = "$TAE_SHA" ] && mv "$TAE.tmp" "$TAE" || rm -f "$TAE.tmp"
+fi
 
-download() {  # url  destination   (resumable)
-  local url="$1" dest="$2"
-  if [ -f "$dest" ] && [ ! -f "$dest.part" ]; then echo "✓ $(basename "$dest") already downloaded"; return 0; fi
-  echo "Downloading $(basename "$dest")…"
-  mkdir -p "$(dirname "$dest")"
-  touch "$dest.part"
-  curl -L --fail --retry 5 --retry-delay 3 -C - -o "$dest.tmp" "$url" || { echo "Download failed — run this setup again to resume."; return 1; }
-  mv "$dest.tmp" "$dest" && rm -f "$dest.part"
-}
-download "$LTX_URL" "$COMFY/models/checkpoints/ltxv-2b-0.9.6-distilled-04-25.safetensors" || { pause; exit 1; }
-download "$T5_URL" "$COMFY/models/text_encoders/t5xxl_fp8_e4m3fn.safetensors" || { pause; exit 1; }
+# ---- Old LTX engine is no longer needed
+if [ -d "$ENGINE/ComfyUI" ]; then
+  echo "(The old LTX/ComfyUI engine stays installed but is no longer used.)"
+fi
 
 echo ""
 echo "Checking your Ollama models…"
 if command -v ollama >/dev/null 2>&1; then
   ollama list 2>/dev/null | grep -q "gemma3:4b" || ollama pull gemma3:4b
-  ollama list 2>/dev/null | grep -q "qwen3-vl:4b" || ollama pull qwen3-vl:4b
 else
   echo "Ollama not found — install it from https://ollama.com for prompt writing and AI Assist."
 fi
 
 echo ""
-echo "✅ Done! Close this window and open Velorn.command — the AI video engine starts automatically."
-echo "   (License: LTX-Video weights use the LTX-Video Open Weights License — check it before commercial use.)"
+if [ -f "$MODEL/mlx_dit.json" ]; then
+  echo "✅ Done! Close this window and open Velorn — prompts now use Wan 2.2 (FastMetal-5B)."
+else
+  echo "❌ The model files are incomplete — run this setup again."
+fi
+echo "   (License: FastMetal / Wan 2.2 weights are Apache-2.0.)"
 pause

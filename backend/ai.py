@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core import TMP_DIR, load_settings, new_id, run_ffmpeg
+import engine
+import wan_engine
 from media import extract_frame, get_media, import_file, media_path
 
 
@@ -39,6 +41,8 @@ def _http(method: str, url: str, body: Any = None, timeout: float = 30, raw: boo
         raise RuntimeError("%s returned %s: %s" % (url.split("?")[0], e.code, detail))
     except urllib.error.URLError as e:
         raise ConnectionError("Cannot reach %s (%s)" % (url.split("/api")[0], e.reason))
+    except (TimeoutError, ConnectionResetError, OSError) as e:
+        raise ConnectionError("No answer from %s (%s)" % (url.split("/api")[0], e))
     if raw:
         return payload
     return json.loads(payload.decode("utf-8") or "null")
@@ -118,19 +122,20 @@ def _pick_model(preferred: str, kind: str) -> str:
     raise RuntimeError("No Ollama models installed. Run: ollama pull gemma3:4b")
 
 
-LTX_PROMPT_GUIDE = """You are a film director who writes prompts for the LTX-Video text-to-video model.
-Rewrite the user's idea into ONE flowing paragraph of 70-140 words, in English, present tense:
-1. Start with the main action in one sentence.
-2. Add specific details about movement and gestures (what moves, how fast, which direction).
-3. Describe the appearance of people/objects precisely (clothes, colours, materials).
-4. Describe the background and environment.
-5. Specify the camera: shot type, angle and camera movement (dolly in, slow pan left, handheld tracking, static).
-6. Describe lighting and colour palette.
-Write it like a cinematographer describing a single continuous shot. No lists, no scene cuts, no on-screen text,
-no camera brand names. Keep the motion physically plausible and continuous.
+LTX_PROMPT_GUIDE = """You turn a user's video idea into a precise prompt for a text-to-video model.
+ACCURACY IS THE TOP PRIORITY. The video must show exactly what the user asked for — nothing more, nothing less.
+Rules:
+- Translate to English if needed (the user may write Bangla, Banglish or English).
+- Keep EVERY subject, object, action, place, colour, number, time of day, mood and camera instruction the user gave.
+- NEVER add people, animals, objects, text or actions the user did not ask for. If the user did not mention a
+  person, the video has no person.
+- You may only add neutral visual detail that is clearly implied (e.g. what a sunset looks like, a sensible
+  camera angle and lighting) so the model understands the scene.
+- One continuous shot, present tense, 40-90 words, concrete visual language. No lists, no scene cuts.
+- Put the main subject and action in the first sentence.
 Return JSON: {"prompt": "...", "negative": "...", "title": "2-4 word title"}.
-The negative prompt lists artefacts to avoid (e.g. "worst quality, blurry, jittery, distorted, warped faces,
-extra limbs, morphing, watermark, text")."""
+The negative prompt lists artefacts to avoid (blurry, distorted, warped faces, extra limbs, morphing, watermark,
+text, low quality) plus anything the user said they do NOT want."""
 
 
 def enhance_prompt(idea: str, style: str = "", camera: str = "") -> Dict[str, str]:
@@ -154,6 +159,26 @@ def enhance_prompt(idea: str, style: str = "", camera: str = "") -> Dict[str, st
         "title": str(data.get("title") or "").strip()[:40],
         "model": model,
     }
+
+
+def video_engine() -> str:
+    pref = (load_settings().get("video_engine") or "auto").lower()
+    if pref == "ltx":
+        return "ltx"
+    if pref == "wan" or wan_engine.installed():
+        return "wan"
+    return "ltx"
+
+
+def video_status() -> Dict[str, Any]:
+    eng = video_engine()
+    if eng == "wan":
+        ok = wan_engine.installed()
+        return {"engine": "wan", "name": "Wan 2.2 · FastMetal-5B", "ready": ok, "installed": ok,
+                "busy": wan_engine.busy()}
+    c = comfy_status()
+    return {"engine": "ltx", "name": "LTX-Video 2B", "ready": bool(c.get("ready")), "installed": bool(c.get("installed")),
+            "busy": False}
 
 
 def analyze_media(media_id: str, job: Any, frames: int = 6) -> Dict[str, Any]:
@@ -230,27 +255,56 @@ Available operations (use only these):
 {"op":"aspect","value":"16:9|9:16|1:1|4:5"}
 {"op":"trim_total","seconds":N}                    shorten the whole video to about N seconds
 {"op":"reverse_order"}
-{"op":"generate_video","prompt":"what the new clip should show, in English","seconds":2-6,"shape":"landscape|portrait|square|auto","quality":"fast|balanced|high","start":"none|continue|playhead"}
-   Use generate_video whenever the user asks to create, generate or make NEW footage / a new clip / a video of something
-   (in any language, e.g. Bangla "video banao", "ekta video toiri koro"). Translate the description to English and keep
-   every detail the user gave. "continue" = continue the selected clip, "playhead" = start from the frame under the playhead.
-   shape "auto" = match the project's aspect ratio. Default seconds 3, quality "fast".
+{"op":"generate_video","prompt":"one shot, described in English","seconds":2-5,"shape":"landscape|portrait|square|auto","continue_previous":true|false,"start":"none|continue|playhead"}
+   generate_video makes NEW footage with an AI video model. Use it when:
+   - the user asks to create / generate / make a video, clip, shot or scene (any language: Bangla "video banao",
+     "toiri koro", Banglish, English), OR
+   - the timeline is EMPTY (clips = []) — then any description means "make this video", so ALWAYS return
+     generate_video ops, even if the user only names a subject or a mood.
+   Rules for generate_video:
+   - The AI model makes 2-5 second shots. For a longer video, plan up to 3 shots (one op each, in order) that
+     together tell the story; set "continue_previous": true when a shot continues the same scene and camera.
+   - Each prompt: translate to English, keep EVERY detail the user gave and add NOTHING new (no extra people,
+     animals, objects or actions). Describe ONE continuous shot. Reuse the same wording across shots.
+   - "reel", "short", "tiktok", "story", "vertical" -> shape "portrait"; "square"/"instagram post" -> "square";
+     otherwise "auto". "continue" start = continue the selected clip; "playhead" = start from the playhead frame.
+   - You may add other ops too (titles, transitions, filters); they are applied after the new clips are added.
+   - If the user only wants changes to existing clips, do NOT generate.
 Return JSON: {"ops":[...], "reply":"one short sentence telling the user what you did"}.
 Reply in the same language the user wrote in.
 If the request is unclear, return {"ops":[], "reply":"a short question"}."""
 
 
-def edit_command(text: str, context: Dict[str, Any]) -> Dict[str, Any]:
+def edit_command(text: str, context: Dict[str, Any], mode: str = "auto") -> Dict[str, Any]:
+    """Turn a natural-language request into editor ops. mode: auto | generate | edit"""
     s = load_settings()
     model = _pick_model(s["prompt_model"], "text")
     ctx = json.dumps(context, ensure_ascii=False)
+    hint = ""
+    empty = not (context.get("clips") or [])
+    if mode == "generate":
+        hint = "\nThe user chose GENERATE mode: they want NEW footage, so return generate_video op(s)."
+    elif mode == "edit":
+        hint = "\nThe user chose EDIT mode: only edit the existing timeline, never use generate_video."
+    elif empty:
+        hint = "\nThe timeline is EMPTY, so the user wants a new video: return generate_video op(s)."
     out = ollama_chat(model, [
         {"role": "system", "content": EDIT_GUIDE},
-        {"role": "user", "content": "Timeline: %s\nRequest: %s" % (ctx, text)},
+        {"role": "user", "content": "Timeline: %s\nRequest: %s%s" % (ctx, text, hint)},
     ], fmt="json", timeout=300, temperature=0.1)
     data = _json_from(out) or {}
     ops = data.get("ops") if isinstance(data.get("ops"), list) else []
-    return {"ops": [o for o in ops if isinstance(o, dict) and o.get("op")][:30],
+    ops = [o for o in ops if isinstance(o, dict) and o.get("op")][:30]
+    gens = [o for o in ops if o.get("op") == "generate_video"]
+    if mode == "edit":
+        ops = [o for o in ops if o.get("op") != "generate_video"]
+    elif not gens and (mode == "generate" or (empty and not ops)):
+        # the model forgot: make one shot from the request itself
+        ops.insert(0, {"op": "generate_video", "prompt": text, "seconds": 3, "shape": "auto"})
+        data["reply"] = ""
+    gens = [o for o in ops if o.get("op") == "generate_video"][:3]
+    others = [o for o in ops if o.get("op") != "generate_video"]
+    return {"ops": gens + others,
             "reply": str(data.get("reply") or ("Done." if ops else "I couldn't turn that into an edit.")),
             "model": model}
 
@@ -284,7 +338,12 @@ def comfy_status() -> Dict[str, Any]:
     try:
         _http("GET", _comfy() + "/system_stats", timeout=3)
     except Exception as e:
-        return {"online": False, "error": str(e), "checkpoints": [], "textEncoders": [], "ltxNodes": False}
+        inst = engine.installed() and video_engine() == "ltx"
+        if inst and not engine.starting():
+            engine.restart_async()  # bring the engine up by itself
+        gpu = engine._gpu["ok"] if inst else True
+        return {"online": False, "error": str(e) if gpu else engine.GPU_MSG, "checkpoints": [], "textEncoders": [],
+                "ltxNodes": False, "installed": inst, "starting": inst and gpu, "gpuProblem": not gpu}
     ckpts = [c for c in _choices("CheckpointLoaderSimple", "ckpt_name") if "ltx" in c.lower()]
     encs = [c for c in _choices("CLIPLoader", "clip_name") if "t5" in c.lower()]
     ltx_nodes = bool(_object_info("EmptyLTXVLatentVideo")) and bool(_object_info("LTXVScheduler"))
@@ -297,6 +356,8 @@ def comfy_status() -> Dict[str, Any]:
         "checkpoint": s["ltx_checkpoint"] or _best(ckpts, ["2b", "distilled"]),
         "textEncoder": s["text_encoder"] or _best(encs, ["fp8"]),
         "ready": ltx_nodes and bool(ckpts) and bool(encs),
+        "installed": True,
+        "starting": False,
     }
 
 
@@ -328,6 +389,15 @@ def _snap(v: int, mult: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, v))
 
 
+def _decode_node() -> Dict[str, Any]:
+    """Tiled VAE decode keeps peak memory low on 16 GB Macs (the plain decode is where most crashes happen)."""
+    req = ((_object_info("VAEDecodeTiled").get("input") or {}).get("required") or {})
+    if "temporal_size" in req:
+        return {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["9", 0], "vae": ["1", 2], "tile_size": 256,
+                                                           "overlap": 64, "temporal_size": 32, "temporal_overlap": 8}}
+    return {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["1", 2]}}
+
+
 def build_ltx_workflow(params: Dict[str, Any], ckpt: str, enc: str, image_name: Optional[str]) -> Dict[str, Any]:
     width = _snap(int(params.get("width", 768)), 32, 256, 1280)
     height = _snap(int(params.get("height", 512)), 32, 256, 1280)
@@ -348,7 +418,7 @@ def build_ltx_workflow(params: Dict[str, Any], ckpt: str, enc: str, image_name: 
         "3": {"class_type": "CLIPTextEncode", "inputs": {"text": params["prompt"], "clip": ["2", 0]}},
         "4": {"class_type": "CLIPTextEncode", "inputs": {"text": params.get("negative") or "", "clip": ["2", 0]}},
         "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
-        "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["1", 2]}},
+        "10": _decode_node(),
         "12": {"class_type": "SaveImage", "inputs": {"images": ["10", 0], "filename_prefix": "velorn/ltx"}},
     }
     if image_name:
@@ -379,18 +449,49 @@ def build_ltx_workflow(params: Dict[str, Any], ckpt: str, enc: str, image_name: 
             "steps": steps, "cfg": cfg}
 
 
+def _generate_wan(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
+    start = time.time()
+    # give the Mac's memory to Wan: stop the old LTX engine if it is running
+    try:
+        _http("POST", _comfy() + "/free", {"unload_models": True, "free_memory": True}, timeout=5)
+    except Exception:
+        pass
+    engine.stop()
+    if (params.get("reference") or {}).get("mediaId"):
+        job.update(0.02, "Start-from-image isn't available with Wan yet — generating from the prompt")
+    out = wan_engine.generate(params, job)
+    meta = getattr(job, "result_meta", {}) or {}
+    title = (params.get("title") or params["prompt"])[:40].strip()
+    title = re.sub(r"[^\w\- ]+", "", title).strip() or "AI clip"
+    job.update(0.97, "Adding to your library")
+    item = import_file(out, "AI - %s.mp4" % title, source="ai", move=True, extra={
+        "prompt": params["prompt"], "seed": meta.get("seed"), "genSize": meta.get("size"),
+        "genFrames": meta.get("frames"), "model": "FastMetal-5B (Wan 2.2)"})
+    try:
+        for p in out.parent.glob("*"):
+            p.unlink(missing_ok=True)
+        out.parent.rmdir()
+    except Exception:
+        pass
+    return {"media": item, "seconds": round(time.time() - start, 1), "seed": meta.get("seed"), "engine": "wan"}
+
+
 def generate_video(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
     if not str(params.get("prompt") or "").strip():
         raise RuntimeError("Write a prompt first")
-    job.update(0.02, "Connecting to ComfyUI")
+    if video_engine() == "wan":
+        return _generate_wan(params, job)
+    job.update(0.02, "Connecting to the AI engine")
+    if not engine.online() and engine.installed():
+        job.update(0.03, "Starting the AI video engine (about a minute)…")
+        engine.start(wait=240)
     st = comfy_status()
     if not st["online"]:
-        from core import ROOT
-        if not (ROOT / "ai-engine" / "ComfyUI" / "main.py").exists():
+        if not engine.installed():
             raise ConnectionError("The AI video engine is not installed yet. Double-click 'Setup AI Models.command' "
                                   "in the Velorn folder (needs about 15 GB free disk space), then reopen Velorn.")
-        raise ConnectionError("The AI video engine is installed but not running. Close Velorn and open it again "
-                              "(or double-click 'Start AI Engine.command'). Details: workspace/ai-engine.log")
+        raise ConnectionError("The AI video engine could not start — %s. (Details: workspace/ai-engine.log)"
+                              % engine.crash_reason())
     if not st["ltxNodes"]:
         raise RuntimeError("This ComfyUI version has no LTX-Video nodes. Update ComfyUI (git pull).")
     ckpt, enc = st.get("checkpoint"), st.get("textEncoder")
@@ -407,6 +508,10 @@ def generate_video(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
         image_name = _upload_image(frame)
         frame.unlink(missing_ok=True)
 
+    mem = engine.memory_free_pct()
+    if mem is not None and mem < 20:
+        job.update(0.05, "Low memory (%d%% free) — close Docker, Chrome tabs and other apps for a faster, safer run" % mem)
+        time.sleep(3)
     built = build_ltx_workflow(params, ckpt, enc, image_name)
     client_id = uuid.uuid4().hex
     res = _http("POST", _comfy() + "/prompt", {"prompt": built["workflow"], "client_id": client_id}, timeout=30)
@@ -420,9 +525,22 @@ def generate_video(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
     # rough time model so the progress bar moves: ~ pixels*frames*steps
     est = max(30.0, built["width"] * built["height"] * built["frames"] * built["steps"] / 2.2e6)
     outputs = None
+    fails = 0
     while True:
         time.sleep(2)
-        hist = _http("GET", _comfy() + "/history/" + prompt_id, timeout=30)
+        try:
+            hist = _http("GET", _comfy() + "/history/" + prompt_id, timeout=60)
+            fails = 0
+        except ConnectionError:
+            fails += 1
+            if engine.alive() or fails < 6:
+                job.update(None, "Generating… %ds (your Mac is busy — close other apps to speed this up)" % int(time.time() - start))
+                continue
+            reason = engine.crash_reason()
+            engine.restart_async()
+            raise RuntimeError("The AI video engine stopped while making your clip — %s. Velorn is restarting it "
+                               "now. Try again with Fast quality and 2–3 seconds, and close Chrome tabs/other heavy "
+                               "apps while it generates." % reason)
         entry = hist.get(prompt_id) if isinstance(hist, dict) else None
         if entry:
             status = entry.get("status") or {}
@@ -435,7 +553,10 @@ def generate_video(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
             outputs = entry.get("outputs") or {}
             if outputs:
                 break
-        q = _http("GET", _comfy() + "/queue", timeout=30)
+        try:
+            q = _http("GET", _comfy() + "/queue", timeout=30)
+        except ConnectionError:
+            continue
         running = any(item[1] == prompt_id for item in q.get("queue_running", []))
         elapsed = time.time() - start
         if running:
@@ -445,6 +566,12 @@ def generate_video(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
             job.update(0.06, "Waiting in ComfyUI queue")
         if elapsed > 3 * 3600:
             raise RuntimeError("Generation timed out")
+
+    def _free() -> None:
+        try:
+            _http("POST", _comfy() + "/free", {"unload_models": True, "free_memory": True}, timeout=20)
+        except Exception:
+            pass
 
     images = []
     for node_out in outputs.values():
@@ -477,4 +604,5 @@ def generate_video(params: Dict[str, Any], job: Any) -> Dict[str, Any]:
     for p in work.glob("*"):
         p.unlink(missing_ok=True)
     work.rmdir()
+    _free()
     return {"media": item, "seconds": round(time.time() - start, 1), "seed": built["seed"]}

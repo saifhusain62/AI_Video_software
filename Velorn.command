@@ -23,8 +23,17 @@ echo "    ╚██╔╝  ███████╗███████╗╚�
 echo "     ╚═╝   ╚══════╝╚══════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   AI video editor"
 echo ""
 
+# An older Velorn server still running? Stop it so the newest version (and the AI engine) start cleanly.
+OLD_PIDS=$(lsof -nP -iTCP:5178 -sTCP:LISTEN -t 2>/dev/null)
+for pid in $OLD_PIDS; do
+  if ps -o command= -p "$pid" | grep -q "backend/server.py"; then
+    echo "Restarting Velorn (stopping the previous copy, pid $pid)…"
+    kill "$pid" 2>/dev/null
+  fi
+done
+for _ in $(seq 1 20); do curl -s -o /dev/null "$URL/api/status" || break; sleep 0.5; done
 if curl -s -o /dev/null "$URL/api/status"; then
-  echo "Velorn is already running — opening it."
+  echo "Another program is using port 5178 — opening it as Velorn."
   open_app
   exit 0
 fi
@@ -65,20 +74,13 @@ if ! curl -s -o /dev/null http://127.0.0.1:11434/api/tags; then
   if [ -d "/Applications/Ollama.app" ]; then open -ga Ollama; fi
 fi
 
-# ---- AI video engine (ComfyUI + LTX-Video), if installed
-COMFY_PID=""
-if [ -x "ai-engine/ComfyUI/.venv/bin/python" ] && ! curl -s -o /dev/null http://127.0.0.1:8188/system_stats; then
-  echo "Starting the AI video engine in the background (log: workspace/ai-engine.log)…"
-  ( cd ai-engine/ComfyUI && PYTORCH_ENABLE_MPS_FALLBACK=1 exec .venv/bin/python main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch ) > "$LOG_DIR/ai-engine.log" 2>&1 &
-  COMFY_PID=$!
-fi
+# ---- AI video engine: the Velorn server starts and watches it (log: workspace/ai-engine.log)
 
 # ---- Velorn server
 .venv/bin/python backend/server.py &
 SERVER_PID=$!
 cleanup() {
-  kill "$SERVER_PID" 2>/dev/null
-  [ -n "$COMFY_PID" ] && kill "$COMFY_PID" 2>/dev/null
+  kill "$SERVER_PID" 2>/dev/null   # the server also stops the AI engine it started
 }
 trap cleanup EXIT INT TERM
 

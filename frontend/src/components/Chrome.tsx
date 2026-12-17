@@ -77,7 +77,7 @@ export function TopBar() {
       <div className="top-right">
         <Dot ok={status?.ffmpeg} label="FFmpeg" title={status?.ffmpeg ? 'FFmpeg ready' : 'Install FFmpeg: brew install ffmpeg'} />
         <Dot ok={status?.ollama.online} label="Ollama" title={status?.ollama.online ? status.ollama.models.join(', ') : 'Open the Ollama app'} />
-        <Dot ok={status?.comfy.ready} label="Video AI" title={status?.comfy.ready ? `LTX-Video: ${status.comfy.checkpoint}` : 'Start AI Engine.command'} />
+        <Dot ok={status?.video?.ready} label={status?.video?.busy ? 'Video AI busy' : 'Video AI'} title={status?.video?.ready ? `${status.video.name} ready` : 'Run Setup AI Models.command'} />
         <button className="icon-btn" title="Settings" onClick={() => set({ showSettings: true })}><Settings2 size={17} /></button>
         <button className="btn primary" onClick={() => set({ showExport: true })}><Download size={15} /> Export</button>
       </div>
@@ -187,7 +187,7 @@ export function SettingsDialog() {
       {opts ? (
         <select className="input" value={s[k]} onChange={(e) => setS({ ...s, [k]: e.target.value })}>
           {(k === 'ltx_checkpoint' || k === 'text_encoder') && <option value="">Auto-detect</option>}
-          {!opts.includes(s[k]) && s[k] && <option value={s[k]}>{s[k]} (not found)</option>}
+          {!opts.includes(s[k] || '') && s[k] && <option value={s[k]}>{s[k]} (not found)</option>}
           {opts.map((o) => <option key={o} value={o}>{o}</option>)}
         </select>
       ) : (
@@ -203,7 +203,15 @@ export function SettingsDialog() {
         {field('ollama_url', 'Ollama address')}
         {field('prompt_model', 'Prompt & edit model', models.length ? models : undefined)}
         {field('vision_model', 'Vision (scene analysis) model', models.length ? models : undefined)}
-        <div className="panel-sub">Video generation (ComfyUI + LTX-Video) {status?.comfy.online ? '· online' : '· offline'}</div>
+        <div className="panel-sub">Video model</div>
+        <label className="num-field wide">Engine
+          <select className="input" value={s.video_engine || 'auto'} onChange={(e) => setS({ ...s, video_engine: e.target.value })}>
+            <option value="auto">Auto (Wan 2.2 if installed)</option>
+            <option value="wan">Wan 2.2 · FastMetal-5B (accurate)</option>
+            <option value="ltx">LTX-Video 2B via ComfyUI (legacy)</option>
+          </select>
+        </label>
+        <div className="panel-sub">Legacy LTX engine (ComfyUI) {status?.comfy.online ? '· online' : '· offline'}</div>
         {field('comfyui_url', 'ComfyUI address')}
         {field('ltx_checkpoint', 'LTX-Video checkpoint', status?.comfy.checkpoints || [])}
         {field('text_encoder', 'Text encoder', status?.comfy.textEncoders || [])}

@@ -100,6 +100,9 @@ export async function startGeneration(o: GenerateOptions): Promise<Job> {
     reference: ref,
     imageStrength: o.imageStrength ?? 1,
     enhance: o.enhance ?? true,
+    quality: o.quality || 'fast',
+    shape,
+    seconds,
   })
   watchJob(job, (j) => {
     if (j.status === 'done') {

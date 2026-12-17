@@ -116,11 +116,16 @@ export interface Status {
     checkpoint?: string
     textEncoder?: string
     ready?: boolean
+    installed?: boolean
+    starting?: boolean
+    gpuProblem?: boolean
     error?: string
   }
+  video?: { engine: 'wan' | 'ltx'; name: string; ready: boolean; installed: boolean; busy: boolean }
   settings: Settings
   workspace: string
   platform: string
+  memFree?: number | null
 }
 
 export interface Settings {
@@ -130,6 +135,7 @@ export interface Settings {
   vision_model: string
   ltx_checkpoint: string
   text_encoder: string
+  video_engine?: string
 }
 
 export interface AnalysisResult {

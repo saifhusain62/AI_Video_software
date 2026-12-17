@@ -18,6 +18,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile  # noqa: E
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse  # noqa: E402
 
 import ai  # noqa: E402
+import engine  # noqa: E402
 import media  # noqa: E402
 from core import (  # noqa: E402
     EXPORTS_DIR, JOBS, MEDIA_DIR, PROJECTS_DIR, ROOT, THUMB_DIR, TMP_DIR, WORKSPACE, ffmpeg_ok, has_filter,
@@ -29,6 +30,22 @@ APP_DIR = ROOT / "app"
 PORT = int(os.environ.get("VELORN_PORT", "5178"))
 
 app = FastAPI(title="Velorn", docs_url=None, redoc_url=None)
+
+
+@app.on_event("startup")
+def _start_engine() -> None:
+    if engine.installed() and ai.video_engine() == "ltx":
+        engine.restart_async()
+
+
+@app.on_event("shutdown")
+def _stop_engine() -> None:
+    engine.stop()
+
+
+@app.get("/api/engine/log")
+def engine_log() -> Any:
+    return {"log": engine.log_tail(80), "online": engine.online()}
 
 
 def body_of(data: Any) -> Dict[str, Any]:
@@ -43,6 +60,8 @@ def status() -> Dict[str, Any]:
         "drawtext": has_filter("drawtext") if ffmpeg_ok() else False,
         "ollama": ai.ollama_status(),
         "comfy": ai.comfy_status(),
+        "video": ai.video_status(),
+        "memFree": engine.memory_free_pct(),
         "settings": load_settings(),
         "workspace": str(WORKSPACE),
         "platform": sys.platform,
@@ -195,6 +214,12 @@ def jobs() -> Any:
     return JOBS.list()
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> Any:
+    import wan_engine
+    return {"ok": wan_engine.cancel(job_id)}
+
+
 @app.get("/api/jobs/{job_id}")
 def job(job_id: str) -> Any:
     j = JOBS.get(job_id)
@@ -277,7 +302,7 @@ async def ai_command(request: Request) -> Any:
     if not text:
         raise HTTPException(400, "Type what you want to change")
     try:
-        return ai.edit_command(text, body_of(data.get("context")))
+        return ai.edit_command(text, body_of(data.get("context")), str(data.get("mode") or "auto"))
     except ConnectionError as e:
         raise HTTPException(503, str(e))
     except RuntimeError as e:

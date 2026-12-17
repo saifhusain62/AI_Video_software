@@ -31,6 +31,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "vision_model": "qwen3-vl:4b",
     "ltx_checkpoint": "",  # empty = auto-detect from ComfyUI
     "text_encoder": "",  # empty = auto-detect from ComfyUI
+    "video_engine": "auto",  # auto = Wan 2.2 (FastMetal) when installed, else LTX via ComfyUI
 }
 
 _settings_lock = threading.Lock()

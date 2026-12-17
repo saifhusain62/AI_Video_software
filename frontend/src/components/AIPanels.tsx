@@ -6,6 +6,7 @@ import { applyOps, keepBestParts, timelineContext } from '../aiOps'
 import { clipStarts, makeText } from '../timeline'
 import type { Job } from '../types'
 import { PRESETS, Quality, Shape, StartFrom, addMediaToTimeline, shapeForProject, startGeneration } from '../actions'
+import { runPrompt, useMagic } from '../magic'
 
 const STYLES = ['Cinematic', 'Photorealistic', 'Anime', '3D render', 'Documentary', 'Product ad', 'Drone shot', 'Slow motion', 'Vintage film', 'Neon night']
 const CAMERAS = ['Static shot', 'Slow dolly in', 'Slow dolly out', 'Pan left', 'Pan right', 'Orbit around subject', 'Handheld tracking shot', 'Crane up', 'Drone flyover', 'Low angle tilt up']
@@ -14,31 +15,21 @@ function EngineStatus() {
   const status = useStore((s) => s.status)
   const set = useStore((s) => s.set)
   if (!status) return null
-  const c = status.comfy
+  const v = status.video
   const o = status.ollama
   return (
-    <div className={'engine-card' + (c.ready ? ' ok' : '')}>
+    <div className={'engine-card' + (v?.ready ? ' ok' : '')}>
       <div className="engine-row">
         {o.online ? <CheckCircle2 size={14} className="ok-ic" /> : <AlertTriangle size={14} className="warn-ic" />}
         <span>Ollama {o.online ? `· ${o.models.length} models` : '· not running (open the Ollama app)'}</span>
       </div>
       <div className="engine-row">
-        {c.ready ? <CheckCircle2 size={14} className="ok-ic" /> : <AlertTriangle size={14} className="warn-ic" />}
-        <span>
-          {!c.online
-            ? 'AI video engine not installed / not running'
-            : !c.ltxNodes
-              ? 'ComfyUI is too old for LTX-Video — update it'
-              : !c.checkpoints.length
-                ? 'LTX-Video model not installed'
-                : !c.textEncoders.length
-                  ? 'T5 text encoder not installed'
-                  : `LTX-Video ready · ${c.checkpoint}`}
-        </span>
+        {v?.ready ? <CheckCircle2 size={14} className="ok-ic" /> : <AlertTriangle size={14} className="warn-ic" />}
+        <span>{v?.ready ? `${v.name} ready${v.busy ? ' · busy' : ''}` : `${v?.name || 'Video model'} not installed`}</span>
       </div>
-      {!c.ready && (
+      {!v?.ready && (
         <div className="engine-help">
-          In the Velorn folder: double-click <b>Setup AI Models.command</b> once (needs ~15 GB free), then close and reopen Velorn.
+          In the Velorn folder: double-click <b>Setup AI Models.command</b> once, then close and reopen Velorn.
           <button className="link" onClick={() => set({ showSettings: true })}>Settings</button>
         </div>
       )}
@@ -238,27 +229,19 @@ function GenJob({ j }: { j: Job }) {
 }
 
 // ------------------------------------------------------------------ AI assist
-type ChatMsg = { role: 'user' | 'ai'; text: string; undo?: boolean; jobId?: string; prompt?: string; stage?: string }
-const chatLog: ChatMsg[] = []
-
-// detects "make me a video of …" in English, Bangla and Banglish
-const GEN_RE = /\b(generate|create|render|produce)\b.{0,40}\b(video|clip|footage|scene|shot|animation)\b|\bmake\b.{0,12}\b(a|an|new|another)\b.{0,30}\b(video|clip|footage|animation)\b|\b(video|clip)\s+(of|showing|about)\b|(video|clip|bhidio)\s*(ta|ti)?\s*(banao|banau|banaw|bana|toiri|tairi|generate|create|kor)|ভিডিও|বানাও|বানান|তৈরি/i
-
 const EXAMPLES = [
-  'Generate a 3 second video of ocean waves crashing on rocks at golden hour',
   'ekta video banao: Dhaka er rastay brishti, rickshaw cholche, cinematic',
+  'A 10 second vertical reel of a coffee being poured in slow motion, warm light',
   'Continue the selected clip: the camera slowly flies up into the clouds',
   'Make it a 9:16 reel with smooth fade transitions',
   'Add a big title "Summer Vibes" at the start for 3 seconds',
   'Give every clip a cinematic look and a slow zoom in',
   'Shorten the whole video to 15 seconds',
-  'Make clip 2 slow motion and mute it',
 ]
 
 export function AssistPanel() {
-  const [, force] = useState(0)
   const [text, setText] = useState('')
-  const [busy, setBusy] = useState(false)
+  const { busy, log, status: magicStatus, progress } = useMagic()
   const [minScore, setMinScore] = useState(6)
   const status = useStore((s) => s.status)
   const selection = useStore((s) => s.selection)
@@ -272,82 +255,11 @@ export function AssistPanel() {
     logRef.current?.scrollTo(0, logRef.current.scrollHeight)
   })
 
-  const runGenerate = async (op: any, userText: string) => {
-    const msg: ChatMsg = { role: 'ai', text: '', stage: 'Writing a pro prompt with Ollama…' }
-    chatLog.push(msg)
-    force((x) => x + 1)
-    let prompt = String(op.prompt || userText)
-    let negative = ''
-    let title = ''
-    try {
-      const r = await api.enhance(prompt, op.style || 'Cinematic', op.camera || '')
-      prompt = r.prompt
-      negative = r.negative
-      title = r.title
-    } catch {
-      /* Ollama offline: use the text as written */
-    }
-    msg.prompt = prompt
-    msg.stage = 'Sending to LTX-Video…'
-    force((x) => x + 1)
-    const start: StartFrom = op.start === 'continue' ? { mode: 'continue' } : op.start === 'playhead' ? { mode: 'playhead' } : { mode: 'none' }
-    const shape: Shape | undefined = ['landscape', 'portrait', 'square'].includes(op.shape) ? op.shape : undefined
-    const quality: Quality = ['fast', 'balanced', 'high'].includes(op.quality) ? op.quality : 'fast'
-    try {
-      const job = await startGeneration({
-        prompt, negative, title, shape, quality, seconds: Number(op.seconds) || 3, start, enhance: true, autoAdd: true,
-        onDone: () => force((x) => x + 1),
-      })
-      msg.jobId = job.id
-      msg.stage = undefined
-      msg.text = `Generating “${title || 'your clip'}” — it will be added to the timeline when ready.`
-    } catch (e: any) {
-      msg.stage = undefined
-      msg.text = '⚠️ ' + e.message
-    }
-    force((x) => x + 1)
-  }
-
-  const send = async (msg?: string) => {
+  const send = (msg?: string) => {
     const q = (msg ?? text).trim()
-    if (!q) return
+    if (!q || busy) return
     setText('')
-    chatLog.push({ role: 'user', text: q })
-    force((x) => x + 1)
-    setBusy(true)
-    try {
-      const st = useStore.getState()
-      let ops: any[] = []
-      let reply = ''
-      if (status?.ollama.online) {
-        try {
-          const r = await api.command(q, timelineContext(st.project, st.selection, st.playhead))
-          ops = r.ops
-          reply = r.reply
-        } catch (e: any) {
-          reply = '⚠️ ' + e.message
-        }
-      }
-      let gens = ops.filter((o) => o.op === 'generate_video')
-      const edits = ops.filter((o) => o.op !== 'generate_video')
-      // safety net: the request clearly asks for new footage but the model didn't say so
-      if (!gens.length && !edits.length && GEN_RE.test(q)) {
-        gens = [{ op: 'generate_video', prompt: q, start: /continue|selected clip|ager clip/i.test(q) ? 'continue' : 'none' }]
-      }
-      let n = 0
-      if (edits.length) commit((p) => { n = applyOps(p, edits, st.selection) })
-      if (n || (!gens.length && reply)) {
-        chatLog.push({ role: 'ai', text: (reply || 'Done.') + (n ? ` (${n} change${n > 1 ? 's' : ''})` : ''), undo: n > 0 })
-      } else if (!gens.length) {
-        chatLog.push({ role: 'ai', text: status?.ollama.online ? "I couldn't turn that into an edit." : 'Open the Ollama app to edit by typing. To make a video, start with “Generate a video of …”.' })
-      }
-      setBusy(false)
-      force((x) => x + 1)
-      for (const g of gens.slice(0, 3)) await runGenerate(g, q)
-    } finally {
-      setBusy(false)
-      force((x) => x + 1)
-    }
+    runPrompt(q)
   }
 
   const clip = selection?.kind === 'clip' ? project.clips.find((c) => c.id === selection.id) : undefined
@@ -382,26 +294,26 @@ export function AssistPanel() {
       {!status?.ollama.online && <div className="engine-card"><AlertTriangle size={14} className="warn-ic" /> Open the Ollama app to use AI Assist.</div>}
       <div className="panel-sub">Type to generate or edit</div>
       <div className="chat" ref={logRef}>
-        {!chatLog.length && (
+        {!log.length && (
           <div className="chat-empty">
-            Describe a new video to generate it, or tell Velorn what to change — your local model ({status?.settings.prompt_model || 'gemma3:4b'}) does the rest.
+            Same as the prompt box under the preview: describe a new video to generate it, or tell Velorn what to change.
+            Your local model ({status?.settings.prompt_model || 'gemma3:4b'}) decides which.
             <div className="pill-row wrap">
               {EXAMPLES.map((e) => <button key={e} className="pill" onClick={() => send(e)}>{e}</button>)}
             </div>
           </div>
         )}
-        {chatLog.map((m, i) => (
-          <div key={i} className={'bubble ' + m.role + (m.jobId || m.stage ? ' gen' : '')}>
-            {m.stage && <span className="row"><Loader2 size={13} className="spin" /> {m.stage}</span>}
-            {m.text}
-            {m.prompt && <details className="gen-prompt"><summary>Prompt</summary>{m.prompt}</details>}
-            {m.jobId && <ChatJob id={m.jobId} />}
-            {m.undo && i === chatLog.length - 1 && (
-              <button className="link" onClick={() => { undo(); m.undo = false; force((x) => x + 1) }}><Undo2 size={12} /> Undo</button>
+        {log.map((m, i) => (
+          <div key={m.id} className={'bubble ' + m.role + (m.jobIds?.length ? ' gen' : '')}>
+            {m.text || (busy && i === log.length - 1 ? <span className="row"><Loader2 size={13} className="spin" /> {magicStatus || 'thinking…'}</span> : '')}
+            {m.prompts?.map((p, k) => <details key={k} className="gen-prompt"><summary>Prompt {m.prompts!.length > 1 ? k + 1 : ''}</summary>{p}</details>)}
+            {m.jobIds?.map((id) => <ChatJob key={id} id={id} />)}
+            {m.undo && i === log.length - 1 && (
+              <button className="link" onClick={() => { undo(); m.undo = false; useMagic.setState({ log: [...log] }) }}><Undo2 size={12} /> Undo</button>
             )}
           </div>
         ))}
-        {busy && <div className="bubble ai"><Loader2 size={14} className="spin" /> thinking…</div>}
+        {busy && log[log.length - 1]?.text && <div className="bubble ai"><Loader2 size={14} className="spin" /> {magicStatus || 'working…'}{progress !== null ? ` ${Math.round(progress * 100)}%` : ''}</div>}
       </div>
       <div className="chat-input">
         <input className="input" placeholder="Edit or generate: “make a video of…”, “add fade transitions”" value={text} onChange={(e) => setText(e.target.value)}
@@ -469,7 +381,7 @@ function ChatJob({ id }: { id: string }) {
   return m ? (
     <div className="job-result" style={{ width: '100%' }}>
       <video src={mediaUrl(m)} muted loop autoPlay playsInline />
-      <span className="muted small">Added to the timeline ✓<br />{j.result.seconds}s to generate</span>
+      <span className="muted small">Done ✓<br />{j.result.seconds}s to generate</span>
     </div>
   ) : null
 }

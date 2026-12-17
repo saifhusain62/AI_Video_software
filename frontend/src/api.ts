@@ -49,6 +49,7 @@ export const api = {
   deleteProject: (id: string) => req('DELETE', `/api/projects/${id}`),
   jobs: () => req<Job[]>('GET', '/api/jobs'),
   job: (id: string) => req<Job>('GET', `/api/jobs/${id}`),
+  cancelJob: (id: string) => req<{ ok: boolean }>('POST', `/api/jobs/${id}/cancel`),
   export: (project: Project, options: Record<string, unknown>) => req<Job>('POST', '/api/export', { project, options }),
   exports: () => req<{ file: string; url: string; size: number; path: string; created: number }[]>('GET', '/api/exports'),
   reveal: (path?: string) => req('POST', '/api/reveal', { path }),
@@ -56,8 +57,8 @@ export const api = {
     req<{ prompt: string; negative: string; title: string; model: string }>('POST', '/api/ai/enhance', { idea, style, camera }),
   generate: (params: Record<string, unknown>) => req<Job>('POST', '/api/ai/generate', params),
   analyze: (mediaId: string, frames = 6) => req<Job>('POST', '/api/ai/analyze', { mediaId, frames }),
-  command: (text: string, context: unknown) =>
-    req<{ ops: any[]; reply: string; model: string }>('POST', '/api/ai/command', { text, context }),
+  command: (text: string, context: unknown, mode = 'auto') =>
+    req<{ ops: any[]; reply: string; model: string }>('POST', '/api/ai/command', { text, context, mode }),
   frame: (mediaId: string, time: number) => req<MediaItem>('POST', '/api/frame', { mediaId, time }),
 }
 

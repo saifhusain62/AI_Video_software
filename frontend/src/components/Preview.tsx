@@ -7,6 +7,7 @@ import {
   projectLength, transitionLen,
 } from '../timeline'
 import type { TextClip, VideoClip } from '../types'
+import PromptBar from './PromptBar'
 
 const FONT_FAMILY: Record<string, string> = {
   sans: 'Arial, Helvetica, sans-serif',
@@ -323,7 +324,7 @@ export default function Preview() {
           ))}
           <div className="stage-empty" ref={emptyRef}>
             <div className="stage-empty-logo">V</div>
-            <p>Import media or generate an AI clip, then add it to the timeline</p>
+            <p>Type a prompt below to generate a video, or import your own media</p>
           </div>
           {activeTexts.map((t) => (
             <div
@@ -338,6 +339,7 @@ export default function Preview() {
           ))}
         </div>
       </div>
+      <PromptBar />
       <div className="preview-bar">
         <span className="tc">
           <b>{fmtTime(playhead, true)}</b> / {fmtTime(total, true)}
